@@ -3,22 +3,25 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>ESP32-CAM WebSocket</title>
+  <title>ESP32-CAM Shots</title>
   <style>
     * { box-sizing: border-box; }
     body {
-      font-family: system-ui, -apple-system, sans-serif;
       background: #111;
       color: #eee;
+      font-family: system-ui, -apple-system, sans-serif;
       margin: 0;
       padding: 20px;
     }
     .bar {
       display: flex;
       gap: 8px;
+      align-items: center;
       flex-wrap: wrap;
-      margin-bottom: 14px;
+      margin-bottom: 12px;
+      max-width: 960px;
     }
+    label { font-size: 13px; color: #ccc; }
     input, button {
       padding: 8px 12px;
       font-size: 14px;
@@ -27,170 +30,133 @@
       background: #1d1d1d;
       color: #fff;
     }
-    input {
-      min-width: 260px;
-      flex: 1 1 260px;
-      max-width: 420px;
-    }
+    input[type="text"] { width: 250px; }
+    input[type="number"] { width: 110px; }
     button {
       cursor: pointer;
       background: #2b6cb0;
       border-color: #2b6cb0;
     }
-    button:hover {
-      background: #3182ce;
-    }
-    .stage {
-      position: relative;
-      max-width: 960px;
-      background: #000;
-      border: 1px solid #262626;
-      border-radius: 8px;
-      overflow: hidden;
-      min-height: 240px;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-    }
+    button:hover { background: #3182ce; }
     img {
-      max-width: 100%;
+      max-width: 960px;
+      width: 100%;
       height: auto;
-      display: none;
-    }
-    img.ready {
+      border-radius: 8px;
+      background: #000;
       display: block;
-    }
-    .placeholder {
-      color: #777;
-      font-size: 14px;
-      padding: 24px;
-      text-align: center;
     }
     .meta {
       margin-top: 8px;
       color: #aaa;
       font-size: 13px;
-      line-height: 1.45;
+      max-width: 960px;
     }
   </style>
 </head>
 <body>
   <div class="bar">
-    <input id="url" value="ws://192.168.100.9:81" autocomplete="off" spellcheck="false" />
-    <button id="btn" type="button">Подключиться</button>
+    <label for="baseUrl">Камера:</label>
+    <input id="baseUrl" type="text" value="http://192.168.100.9:81" />
+
+    <label for="intervalMs">Интервал (мс):</label>
+    <input id="intervalMs" type="number" min="100" max="60000" step="50" value="500" />
+
+    <button id="applyBtn" type="button">Применить</button>
+    <button id="toggleBtn" type="button">Пауза</button>
   </div>
 
-  <div class="stage">
-    <div class="placeholder" id="placeholder">Нет сигнала — нажмите «Подключиться»</div>
-    <img id="frame" alt="Поток с камеры" />
-  </div>
-
-  <div class="meta" id="meta">Статус: отключено</div>
+  <img id="frame" alt="Кадры с ESP32-CAM" />
+  <div class="meta" id="meta">Запуск...</div>
 
   <script>
-    const urlInput = document.getElementById('url');
-    const btn = document.getElementById('btn');
+    const baseUrlInput = document.getElementById('baseUrl');
+    const intervalInput = document.getElementById('intervalMs');
+    const applyBtn = document.getElementById('applyBtn');
+    const toggleBtn = document.getElementById('toggleBtn');
     const img = document.getElementById('frame');
-    const placeholder = document.getElementById('placeholder');
     const meta = document.getElementById('meta');
 
-    let ws = null;
-    let lastUrl = null;
+    let intervalMs = 500;
+    let running = true;
+    let timerId = null;
     let count = 0;
-    let lastError = '';
 
-    function normalizeWsUrl(raw) {
-      const trimmed = raw.trim();
-      if (!trimmed) return '';
-      if (trimmed.startsWith('ws://') || trimmed.startsWith('wss://')) {
-        return trimmed;
-      }
-      return 'ws://' + trimmed;
+    function normalizeBaseUrl(raw) {
+      let s = raw.trim().replace(/\/+$/, '');
+      if (!s) return 'http://192.168.100.9:81';
+      if (!/^https?:\/\//i.test(s)) s = 'http://' + s;
+      return s;
     }
 
-    function cleanupFrameUrl() {
-      if (lastUrl) {
-        URL.revokeObjectURL(lastUrl);
-        lastUrl = null;
-      }
+    function clampInterval(val) {
+      const n = Number(val);
+      if (!Number.isFinite(n)) return 500;
+      return Math.min(60000, Math.max(100, Math.round(n)));
     }
 
-    function setDisconnectedUi(text) {
-      btn.textContent = 'Подключиться';
-      meta.textContent = text;
+    async function syncIntervalToCam(baseUrl, ms) {
+      try {
+        await fetch(`${baseUrl}/set-interval?ms=${ms}`, { cache: 'no-store' });
+      } catch (_) {}
     }
 
-    btn.addEventListener('click', () => {
-      if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
-        ws.close(1000, 'Manual disconnect');
-        return;
-      }
+    function scheduleNext() {
+      clearTimeout(timerId);
+      if (!running) return;
+      timerId = setTimeout(tick, intervalMs);
+    }
 
-      const targetUrl = normalizeWsUrl(urlInput.value);
-      if (!targetUrl) {
-        meta.textContent = 'Статус: укажите адрес WebSocket';
-        return;
-      }
-      urlInput.value = targetUrl;
-      lastError = '';
+    async function tick() {
+      if (!running) return;
+      const baseUrl = normalizeBaseUrl(baseUrlInput.value);
+      const tStart = performance.now();
 
       try {
-        ws = new WebSocket(targetUrl);
-      } catch (err) {
-        setDisconnectedUi(`Статус: неверный адрес (${err.message})`);
-        return;
+        const res = await fetch(`${baseUrl}/shot.jpg?t=${Date.now()}`, { cache: 'no-store' });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const blob = await res.blob();
+        const url = URL.createObjectURL(blob);
+        const prev = img.src;
+        img.onload = () => {
+          if (prev.startsWith('blob:')) URL.revokeObjectURL(prev);
+        };
+        img.src = url;
+        count++;
+        const elapsed = Math.round(performance.now() - tStart);
+        meta.textContent = `Кадров: ${count} | ${(blob.size / 1024).toFixed(1)} КБ | Загрузка: ${elapsed} мс | Интервал: ${intervalMs} мс`;
+      } catch (e) {
+        meta.textContent = `Ошибка: ${e.message} (проверь HTTP/HTTPS и VPN) | Интервал: ${intervalMs} мс`;
       }
 
-      ws.binaryType = 'arraybuffer';
-      btn.textContent = 'Отмена';
-      meta.textContent = `Статус: подключение к ${targetUrl}...`;
+      scheduleNext();
+    }
 
-      ws.onopen = () => {
-        btn.textContent = 'Отключиться';
-        meta.textContent = `Статус: подключено (${targetUrl}) | Ожидание кадров...`;
-      };
-
-      ws.onmessage = (ev) => {
-        if (!(ev.data instanceof ArrayBuffer) || ev.data.byteLength < 100) {
-          return;
-        }
-
-        const bytes = new Uint8Array(ev.data);
-        // Базовая проверка JPEG SOI (FF D8)
-        if (bytes[0] !== 0xff || bytes[1] !== 0xd8) {
-          return;
-        }
-
-        const blob = new Blob([ev.data], { type: 'image/jpeg' });
-        const nextUrl = URL.createObjectURL(blob);
-
-        img.onload = () => {
-          img.classList.add('ready');
-          placeholder.style.display = 'none';
-          cleanupFrameUrl();
-          lastUrl = nextUrl;
-        };
-
-        img.onerror = () => {
-          URL.revokeObjectURL(nextUrl);
-        };
-
-        img.src = nextUrl;
-        count++;
-        meta.textContent = `Кадров: ${count} | Последний: ${(ev.data.byteLength / 1024).toFixed(1)} КБ`;
-      };
-
-      ws.onerror = () => {
-        lastError = 'ошибка сокета (проверьте IP, порт 81 и сеть)';
-      };
-
-      ws.onclose = (ev) => {
-        const reason = ev.reason ? ` — ${ev.reason}` : '';
-        const errPart = lastError ? ` | ${lastError}` : '';
-        setDisconnectedUi(`Статус: отключено (код ${ev.code}${reason})${errPart}`);
-        ws = null;
-      };
+    applyBtn.addEventListener('click', async () => {
+      const baseUrl = normalizeBaseUrl(baseUrlInput.value);
+      baseUrlInput.value = baseUrl;
+      intervalMs = clampInterval(intervalInput.value);
+      intervalInput.value = intervalMs;
+      await syncIntervalToCam(baseUrl, intervalMs);
+      tick();
     });
+
+    toggleBtn.addEventListener('click', () => {
+      running = !running;
+      toggleBtn.textContent = running ? 'Пауза' : 'Старт';
+      if (running) {
+        tick();
+      } else {
+        clearTimeout(timerId);
+        meta.textContent = `Пауза | Кадров: ${count} | Интервал: ${intervalMs} мс`;
+      }
+    });
+
+    intervalInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') applyBtn.click();
+    });
+
+    tick();
   </script>
 </body>
 </html>
